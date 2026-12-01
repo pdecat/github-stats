@@ -8,6 +8,13 @@ import aiohttp
 import requests
 
 
+# GitHub aborts a GraphQL query that runs longer than 10 seconds with an HTML
+# 502. Each repository node also fetches its languages, so 100 owned plus 100
+# contributed repositories per page went past that limit.
+REPOS_PAGE_SIZE = 25
+GRAPHQL_ATTEMPTS = 5
+
+
 ###############################################################################
 # Main Classes
 ###############################################################################
@@ -35,35 +42,46 @@ class Queries(object):
         """
         Make a request to the GraphQL API using the authentication token from
         the environment
+        Transient failures (5xx, non-JSON bodies, responses without data) are
+        retried with backoff. Once retries are exhausted, raise instead of
+        returning an empty result, so a run never commits zeroed-out images.
         :param generated_query: string query to be sent to the API
         :return: decoded GraphQL JSON output
         """
         headers = {
             "Authorization": f"Bearer {self.access_token}",
         }
-        try:
-            async with self.semaphore:
-                r_async = await self.session.post(
-                    "https://api.github.com/graphql",
-                    headers=headers,
-                    json={"query": generated_query},
-                )
-            result = await r_async.json()
-            if result is not None:
-                return result
-        except:
-            print("aiohttp failed for GraphQL query")
-            # Fall back on non-async requests
-            async with self.semaphore:
-                r_requests = requests.post(
-                    "https://api.github.com/graphql",
-                    headers=headers,
-                    json={"query": generated_query},
-                )
-                result = r_requests.json()
-                if result is not None:
-                    return result
-        return dict()
+        last_error = ""
+        for attempt in range(1, GRAPHQL_ATTEMPTS + 1):
+            try:
+                async with self.semaphore:
+                    async with self.session.post(
+                        "https://api.github.com/graphql",
+                        headers=headers,
+                        json={"query": generated_query},
+                    ) as r_async:
+                        if r_async.status != 200:
+                            last_error = f"HTTP {r_async.status}"
+                        else:
+                            result = await r_async.json()
+                            if isinstance(result, dict) and result.get("data"):
+                                return result
+                            # Only log error types: messages can name
+                            # private repositories and the logs are public.
+                            errors = (result or {}).get("errors") or []
+                            types = sorted({e.get("type", "?") for e in errors})
+                            last_error = f"no data, error types {types}"
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                last_error = type(e).__name__
+            print(
+                f"GraphQL query attempt {attempt}/{GRAPHQL_ATTEMPTS} "
+                f"failed: {last_error}"
+            )
+            if attempt < GRAPHQL_ATTEMPTS:
+                await asyncio.sleep(2**attempt)
+        raise RuntimeError(
+            f"GraphQL query failed after {GRAPHQL_ATTEMPTS} attempts: {last_error}"
+        )
 
     async def query_rest(self, path: str, params: Optional[Dict] = None) -> Dict:
         """
@@ -134,7 +152,7 @@ class Queries(object):
             after_owned = "null" if owned_cursor is None else f'"{owned_cursor}"'
             owned_query = f"""
     repositories(
-        first: 100,
+        first: {REPOS_PAGE_SIZE},
         orderBy: {{
             field: UPDATED_AT,
             direction: DESC
@@ -171,7 +189,7 @@ class Queries(object):
             after_contrib = "null" if contrib_cursor is None else f'"{contrib_cursor}"'
             contrib_query = f"""
     repositoriesContributedTo(
-        first: 100,
+        first: {REPOS_PAGE_SIZE},
         includeUserRepositories: false,
         orderBy: {{
             field: UPDATED_AT,
